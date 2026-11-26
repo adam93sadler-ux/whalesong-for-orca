@@ -1,0 +1,210 @@
+/**
+ * The plugin's worker: finds agent replies and turns text into speech. The panel has no network
+ * and no file access, so it asks for both with `plugin.request`.
+ *
+ *   conversations  -> chats and terminal sessions that have replies, newest first
+ *   replies        -> the replies of one conversation
+ *   pulse          -> a cheap fingerprint of one conversation, so the panel notices new replies
+ *   speak, voices  -> Edge neural speech (src/tts.ts)
+ */
+
+import { stat } from "node:fs/promises";
+import type { Activate } from "orca/worker";
+import { close, listVoices, synthesize, type Prosody } from "./tts.ts";
+import * as chat from "./sources/chat.ts";
+import * as terminal from "./sources/transcripts.ts";
+import type { Conversation, Reply } from "./replies.ts";
+import { engine } from "./sqlite.ts";
+import { focus } from "./sources/focus.ts";
+
+// ---------- speech ----------
+
+/** Tries per clip. The wait before each retry doubles, so a throttling service is not pushed harder. */
+const ATTEMPTS = 4;
+const RETRY_DELAY_MS = 500;
+/** Matches the panel's longest piece with room to spare; anything bigger is not from our panel. */
+const MAX_TEXT = 2000;
+/** No retry starts after this long, so a request settles before the panel's 60 s timeout. */
+const RETRY_BUDGET_MS = 20_000;
+
+type SpeakInput = Prosody & { text: string };
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * The service queues clients that send bursts, delaying every answer by seconds. Requests
+ * therefore go out one at a time, whatever the panel asks for.
+ */
+let queue: Promise<unknown> = Promise.resolve();
+const serial = <T>(job: () => Promise<T>): Promise<T> => {
+  const next = queue.then(job, job);
+  queue = next.catch(() => {});
+  return next;
+};
+
+function invalid(message: string): Error {
+  return Object.assign(new Error(message), { code: "invalid_params" });
+}
+
+export async function speak(input: unknown, signal?: AbortSignal) {
+  const { text, voice, rate, pitch, volume } = (input ?? {}) as Partial<SpeakInput>;
+  if (typeof text !== "string" || !text.trim() || text.length > MAX_TEXT) throw invalid("text must be 1-2000 characters");
+  if (![voice, rate, pitch, volume].every((v) => typeof v === "string")) throw invalid("voice, rate, pitch and volume are strings");
+  const prosody = { voice, rate, pitch, volume } as Prosody;
+  return serial(async () => {
+    const started = Date.now();
+    for (let attempt = 1; ; attempt++) {
+      if (signal?.aborted) throw Object.assign(new Error("cancelled"), { code: "cancelled" });
+      try {
+        const { audio, boundaries } = await synthesize(text, prosody);
+        return { audio: Buffer.from(audio).toString("base64"), boundaries };
+      } catch (error) {
+        if (attempt >= ATTEMPTS || Date.now() - started > RETRY_BUDGET_MS || /Not a (voice|prosody)/.test(String(error))) throw error;
+        await sleep(RETRY_DELAY_MS * 2 ** (attempt - 1));
+      }
+    }
+  });
+}
+
+// ---------- replies ----------
+
+type Known = chat.ChatConversation | terminal.TranscriptConversation;
+/** The last listing, so `replies` and `pulse` know where a conversation lives without listing again. */
+const known = new Map<string, Known>();
+let listedAt = 0;
+let listing: Promise<{ conversations: Conversation[]; problems: string[] }> | undefined;
+/** Listing walks the transcript folders; the panel's pulse asks often, so answers are reused briefly. */
+const LIST_TTL_MS = 8_000;
+
+const publicShape = ({ id, source, agent, title, place, path, updatedAt, askedAt }: Known): Conversation => ({
+  id,
+  source,
+  agent,
+  title,
+  place,
+  path,
+  updatedAt,
+  askedAt,
+});
+
+async function list(force = false) {
+  if (!force && listing && Date.now() - listedAt < LIST_TTL_MS) return listing;
+  listedAt = Date.now();
+  listing = (async () => {
+    const problems: string[] = [];
+    let chats: chat.ChatConversation[] = [];
+    if (chat.available()) {
+      try {
+        chats = await chat.conversations();
+      } catch (error) {
+        problems.push(`Could not read Orca's chats: ${(error as Error).message}`);
+      }
+    }
+    const nativeIds = new Set(chats.flatMap((c) => c.nativeIds));
+    let terminals: terminal.TranscriptConversation[] = [];
+    try {
+      terminals = await terminal.conversations(nativeIds);
+    } catch (error) {
+      problems.push(`Could not read terminal transcripts: ${(error as Error).message}`);
+    }
+    known.clear();
+    for (const c of [...chats, ...terminals]) known.set(c.id, c);
+    const conversations = [...known.values()].sort((a, b) => b.updatedAt - a.updatedAt).map(publicShape);
+    return { conversations, problems };
+  })();
+  listing.catch(() => (listing = undefined));
+  return listing;
+}
+
+async function find(id: string): Promise<Known> {
+  if (!known.has(id)) await list(true);
+  const c = known.get(id);
+  if (!c) throw Object.assign(new Error("That conversation is no longer listed."), { code: "action_failed" });
+  return c;
+}
+
+export async function replies(input: unknown): Promise<Reply[]> {
+  const { conversationId, limit = 30 } = (input ?? {}) as { conversationId?: string; limit?: number };
+  if (typeof conversationId !== "string") throw invalid("conversationId is required");
+  const c = await find(conversationId);
+  if (c.source === "chat") {
+    const chatConversation = c as chat.ChatConversation;
+    return chat.replies(chatConversation.id.slice("chat:".length), chatConversation.epoch, limit);
+  }
+  return terminal.replies(c as terminal.TranscriptConversation, limit);
+}
+
+/** Changes whenever the conversation may have a new or longer reply. Costs one lookup or one stat. */
+async function fingerprint(c: Known): Promise<string> {
+  if (c.source === "chat") return `${c.id}|${await chat.revision(c.id.slice("chat:".length))}`;
+  const s = await stat((c as terminal.TranscriptConversation).file);
+  return `${c.id}|${s.size}|${s.mtimeMs}`;
+}
+
+export function latestAsked(conversations: Conversation[]): Conversation | undefined {
+  return conversations.reduce<Conversation | undefined>((best, c) => (!best || c.askedAt > best.askedAt ? c : best), undefined);
+}
+
+/**
+ * The conversation on screen in Orca: the focused chat tab; else, for a terminal or other tab, the
+ * conversation last typed into in that workspace's folder; else the one last typed into anywhere.
+ * `how` says which, so the panel can be honest about a guess.
+ */
+export async function current(conversations: Conversation[]): Promise<{ id: string | null; how: "tab" | "folder" | "latest" | "empty-chat" }> {
+  const f = await focus();
+  if (f?.chatSessionId) {
+    const id = `chat:${f.chatSessionId}`;
+    if (conversations.some((c) => c.id === id)) return { id, how: "tab" };
+    // A chat with no reply yet is not listed; show it as empty rather than another chat.
+    return { id: null, how: "empty-chat" };
+  }
+  if (f?.path) {
+    const here = latestAsked(conversations.filter((c) => c.path === f.path));
+    if (here) return { id: here.id, how: "folder" };
+  }
+  return { id: latestAsked(conversations)?.id ?? null, how: "latest" };
+}
+
+/** `current` follows the conversation on screen; any other value is a conversation id to stay on. */
+export async function pulse(input: unknown) {
+  const { conversationId = "current" } = (input ?? {}) as { conversationId?: string };
+  const { conversations } = await list();
+  let id: string | null = conversationId;
+  let how: string = "picked";
+  if (conversationId === "current") ({ id, how } = await current(conversations));
+  if (!id) return { conversationId: null, fingerprint: "", how };
+  const c = await find(id).catch(() => undefined);
+  if (!c) return { conversationId: null, fingerprint: "", how };
+  return { conversationId: c.id, fingerprint: await fingerprint(c), how };
+}
+
+/**
+ * Speech sockets and file reads can fail after the request that started them has answered. Such a
+ * stray error must cost one log line, never the worker: Orca stops a plugin that keeps crashing.
+ */
+let guarded = false;
+function guard() {
+  if (guarded) return;
+  guarded = true;
+  process.on("unhandledRejection", (reason) => console.error("Whalesong: unhandled rejection:", reason));
+  process.on("uncaughtException", (error) => console.error("Whalesong: uncaught exception:", error));
+}
+
+const activate: Activate = (orca) => {
+  guard();
+  orca.panels.handle("speak", (input, { signal }) => speak(input, signal));
+  orca.panels.handle("voices", () => listVoices());
+  orca.panels.handle("conversations", async (input) => {
+    const { force = false } = (input ?? {}) as { force?: boolean };
+    return { ...(await list(force)), engine: await engine() };
+  });
+  orca.panels.handle("replies", (input) => replies(input));
+  orca.panels.handle("pulse", (input) => pulse(input));
+  // The panel owns playback (audio needs its page), so the shortcut only tells it to act.
+  orca.commands.register("whalesong.latest", () => {
+    orca.panels.post("latest", {});
+  });
+};
+
+export default activate;
+export const deactivate = close;

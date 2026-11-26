@@ -1,0 +1,19 @@
+{
+  "name": "whalesong",
+  "private": true,
+  "type": "module",
+  "description": "Orca plugin: a play button for every agent reply, chat and terminal, read aloud with natural voices.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "test": "node --test \"test/*.test.ts\"",
+    "validate": "orca plugin validate .",
+    "typecheck": "tsc -p ."
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.2",
+    "typescript": "^5.9.3"
+  }
+}

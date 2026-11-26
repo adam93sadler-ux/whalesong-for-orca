@@ -1,0 +1,140 @@
+/**
+ * Replies from Orca's chat view, for every agent it runs there (Claude, Codex, Antigravity, …).
+ *
+ * Orca keeps each chat as a journal of items in `agent-session-domain.db`: the person's messages,
+ * the agent's text blocks, tool calls and a `turn` item per turn. The plugin API gives no access to
+ * the conversation, so this reads that file directly, read-only. It is Orca's private format and
+ * can change in any release; everything here fails soft and the panel says so.
+ */
+
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { query, type Row } from "../sqlite.ts";
+import { isSilent, oneLine, pathOf, placeOf, summarize, type Conversation, type Reply, type Step } from "../replies.ts";
+
+export const chatDb = () => join(process.env.ORCA_USER_DATA ?? join(homedir(), ".config", "orca"), "agent-session-domain.db");
+
+export const available = () => existsSync(chatDb());
+
+type Record = {
+  provider?: string;
+  conversationName?: string;
+  location?: { workspaceId?: string };
+  lastTurn?: { prompt?: string };
+  providerHandleChain?: { handle?: { sessionId?: string; threadId?: string; nativeId?: string } }[];
+};
+
+const parse = <T>(json: unknown): T | undefined => {
+  try {
+    return JSON.parse(String(json)) as T;
+  } catch {
+    return undefined;
+  }
+};
+
+export type ChatConversation = Conversation & { epoch: string; nativeIds: string[] };
+
+/** Chats that have at least one reply, most recently active first. */
+export async function conversations(limit = 40): Promise<ChatConversation[]> {
+  const rows = await query(
+    chatDb(),
+    `SELECT r.session_id, r.record_json, s.epoch, s.last_activity_at,
+            (SELECT MAX(json_extract(u.payload_json, '$.observedAt')) FROM journal_items u
+              WHERE u.session_id = r.session_id AND u.epoch = s.epoch AND u.hidden = 0 AND u.prompt = 1
+                AND json_extract(u.payload_json, '$.body.from') IS NULL) AS asked_at
+       FROM agent_session_records r JOIN journal_chat_state s USING (session_id)
+      WHERE s.epoch IS NOT NULL
+        AND EXISTS (SELECT 1 FROM journal_items i
+                     WHERE i.session_id = r.session_id AND i.epoch = s.epoch
+                       AND i.hidden = 0 AND i.message_role = 'assistant' AND i.assistant_prose = 1)
+      ORDER BY s.last_activity_at DESC LIMIT ?`,
+    [limit],
+  );
+  return rows.map((row) => {
+    const record = parse<Record>(row.record_json) ?? {};
+    const nativeIds = (record.providerHandleChain ?? [])
+      .map((link) => link.handle?.sessionId ?? link.handle?.threadId ?? link.handle?.nativeId)
+      .filter((id): id is string => typeof id === "string");
+    return {
+      id: `chat:${row.session_id}`,
+      source: "chat" as const,
+      agent: record.provider ?? "agent",
+      title: record.conversationName || oneLine(record.lastTurn?.prompt ?? "", 80) || "Chat",
+      place: placeOf(record.location?.workspaceId),
+      path: pathOf(record.location?.workspaceId),
+      updatedAt: Number(row.last_activity_at) || 0,
+      askedAt: Number(row.asked_at) || 0,
+      epoch: String(row.epoch),
+      nativeIds,
+    };
+  });
+}
+
+type Payload = {
+  body?: { kind?: string; role?: string; state?: string; blocks?: { type?: string; text?: string }[]; from?: unknown };
+  turnScope?: { turnItemId?: string };
+  observedAt?: number;
+};
+
+const textOf = (payload: Payload | undefined) =>
+  (payload?.body?.blocks ?? []).flatMap((b) => (b.type === "text" && b.text ? [b.text] : [])).join("\n");
+
+/**
+ * The newest `limit` replies of one chat, oldest first. A reply runs from one of the person's
+ * messages to the next; its `turn` item says whether the agent has finished.
+ */
+export async function replies(sessionId: string, epoch: string, limit = 30): Promise<Reply[]> {
+  // Only rows that matter for reading, newest first, so a long chat costs the same as a short one.
+  const rows: Row[] = await query(
+    chatDb(),
+    // Tool calls only mark where narration ends, so their (large) payloads are not loaded.
+    `SELECT item_id, kind, message_role, assistant_prose, lifecycle_state,
+            CASE WHEN kind IN ('tool-call', 'diff') THEN NULL ELSE payload_json END AS payload_json
+       FROM journal_items
+      WHERE session_id = ? AND epoch = ? AND hidden = 0 AND root = 1
+        AND (kind IN ('turn', 'tool-call', 'diff') OR (kind = 'message' AND message_role IN ('user', 'assistant')))
+      ORDER BY sequence DESC, sequence_index DESC, ordinal DESC
+      LIMIT 3000`,
+    [sessionId, epoch],
+  );
+  rows.reverse();
+
+  type Draft = { id: string; at: number; prompt: string; fromAgent: boolean; steps: Step[]; turnState?: string };
+  const drafts: Draft[] = [];
+  let draft: Draft | undefined;
+  for (const row of rows) {
+    const payload = parse<Payload>(row.payload_json);
+    if (row.kind === "message" && row.message_role === "user") {
+      const fromAgent = payload?.body?.from != null;
+      draft = { id: String(row.item_id), at: payload?.observedAt ?? 0, prompt: oneLine(textOf(payload)), fromAgent, steps: [] };
+      drafts.push(draft);
+      continue;
+    }
+    if (!draft) {
+      // The window starts mid-turn: keep its replies under an unnamed prompt.
+      draft = { id: `${sessionId}:head`, at: payload?.observedAt ?? 0, prompt: "", fromAgent: false, steps: [] };
+      drafts.push(draft);
+    }
+    if (row.kind === "turn") draft.turnState = payload?.body?.state ?? String(row.lifecycle_state ?? "");
+    else if (row.kind === "message" && Number(row.assistant_prose) === 1) draft.steps.push({ kind: "text", text: textOf(payload) });
+    else if (row.kind === "tool-call" || row.kind === "diff") draft.steps.push({ kind: "tool" });
+  }
+
+  return drafts
+    .filter((d) => d.steps.some((s) => s.kind === "text"))
+    .slice(-limit)
+    .map((d, i, all) => {
+      const { answer, full } = summarize(d.steps);
+      // A turn with no turn item yet is done once a later prompt exists.
+      const done = d.turnState ? d.turnState !== "running" : i < all.length - 1;
+      return { id: `chat:${sessionId}:${d.id}`, conversationId: `chat:${sessionId}`, at: d.at, prompt: d.prompt, fromAgent: d.fromAgent, answer, full, done };
+    })
+    .filter((r) => !isSilent(r.answer));
+}
+
+/** Grows with every change to one chat, so polling it costs one indexed lookup. */
+export async function revision(sessionId: string): Promise<string> {
+  const [row] = await query(chatDb(), `SELECT last_sequence, epoch FROM journal_chat_state WHERE session_id = ?`, [sessionId]);
+  return row ? `${row.epoch}:${row.last_sequence}` : "";
+}
